@@ -1036,14 +1036,26 @@ async fn handle_pair_device_inner(
     }
 
     if !dev.is_connected().await.unwrap_or(false) {
-        eprintln!(
-            "[Daemon] Device {} ({}) disconnected before pairing finished; notifying ZwiftApp.exe (status=4)",
-            addr, name
-        );
         for h in abort_handles {
             h.abort();
         }
-        let _ = tx.send(build_evt_device_update(4, addr_u64, rssi, &name, &[]));
+        // Typical on a weak first contact (strap just put on, rider not at the bike yet). ZwiftApp.exe
+        // never re-requests a pair after this, so a status=4 here left the device on "Connecting..."
+        // until the user re-paired by hand. Keep its pair pending instead and retry in the background;
+        // the reconnect's status=3 completes the pair Zwift is still waiting on.
+        if state.lock().await.wanted.contains(&addr_u64) && !tx.is_closed() {
+            eprintln!(
+                "[Daemon] Device {} ({}) disconnected before pairing finished; retrying in the background",
+                addr, name
+            );
+            spawn_reconnect(adapter.clone(), addr_u64, state.clone(), connect_lock.clone(), tx.clone());
+        } else {
+            eprintln!(
+                "[Daemon] Device {} ({}) disconnected before pairing finished; notifying ZwiftApp.exe (status=4)",
+                addr, name
+            );
+            let _ = tx.send(build_evt_device_update(4, addr_u64, rssi, &name, &[]));
+        }
         return;
     }
 
