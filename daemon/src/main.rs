@@ -925,7 +925,14 @@ async fn handle_pair_device_inner(
                 }
             }
 
-            if can_notify {
+            // Only subscribe where ZwiftApp.exe can use the data: services it asked to scan for, plus
+            // Battery. Each subscription is a GATT round trip (up to ~3s each on a Polar H10, which also
+            // exposes several vendor notify characteristics Zwift never reads).
+            let wanted_svc = ch_hyphen.starts_with("00002a19-") || {
+                let st = state.lock().await;
+                st.mapper.filter_services.contains_key(&svc_uuid)
+            };
+            if can_notify && wanted_svc {
                 notify_chars.push((svc_uuid_str.clone(), ch_uuid_str.clone(), ch_uuid, ch.clone()));
             }
 
