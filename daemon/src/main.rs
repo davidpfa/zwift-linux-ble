@@ -208,6 +208,8 @@ struct SharedState {
     /// Devices ZwiftApp.exe has asked to pair and not unpaired/purged. Used to auto-reconnect after a
     /// link drop: on Windows the BLE stack reconnects transparently, so Zwift never re-requests a pair.
     wanted: HashSet<u64>,
+    /// Devices with a spawn_reconnect loop running, so a failed retry doesn't start a second one.
+    reconnecting: HashSet<u64>,
 }
 
 /// Wait until `addr` is actually heard advertising (an RSSI update, or re-creation by BlueZ), holding
@@ -262,43 +264,57 @@ fn spawn_reconnect(
     tx: mpsc::UnboundedSender<Vec<u8>>,
 ) {
     tokio::spawn(async move {
-        let addr = u64_to_addr(addr_u64);
-        let mut misses: u64 = 0;
-        loop {
-            if tx.is_closed() {
-                return; // ZwiftApp.exe went away
-            }
-            {
-                let st = state.lock().await;
-                if !st.wanted.contains(&addr_u64) || st.connected_devices.contains_key(&addr_u64) {
-                    return;
-                }
-                if st.pairing_in_progress.contains(&addr_u64) {
-                    drop(st);
-                    sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-            }
-            if !wait_for_advertisement(&adapter, addr, Duration::from_secs(10)).await {
-                // Back off so a controller left switched off doesn't keep the radio scanning nonstop.
-                misses += 1;
-                sleep(Duration::from_secs((5 * misses).min(30))).await;
-                continue;
-            }
-            misses = 0;
-            println!("[Daemon] {} is advertising again; reconnecting", addr);
-            // Boxed to break the async type cycle (handle_pair_device -> watcher -> spawn_reconnect).
-            let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
-                handle_pair_device(adapter.clone(), addr_u64, state.clone(), connect_lock.clone(), tx.clone()),
-            );
-            fut.await;
-            if state.lock().await.connected_devices.contains_key(&addr_u64) {
-                println!("[Daemon] Reconnected {} after link drop", addr);
+        if !state.lock().await.reconnecting.insert(addr_u64) {
+            return; // a reconnect loop for this device is already running
+        }
+        reconnect_loop(adapter, addr_u64, state.clone(), connect_lock, tx).await;
+        state.lock().await.reconnecting.remove(&addr_u64);
+    });
+}
+
+async fn reconnect_loop(
+    adapter: Adapter,
+    addr_u64: u64,
+    state: Arc<Mutex<SharedState>>,
+    connect_lock: Arc<Mutex<()>>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+) {
+    let addr = u64_to_addr(addr_u64);
+    let mut misses: u64 = 0;
+    loop {
+        if tx.is_closed() {
+            return; // ZwiftApp.exe went away
+        }
+        {
+            let st = state.lock().await;
+            if !st.wanted.contains(&addr_u64) || st.connected_devices.contains_key(&addr_u64) {
                 return;
             }
-            sleep(Duration::from_secs(3)).await;
+            if st.pairing_in_progress.contains(&addr_u64) {
+                drop(st);
+                sleep(Duration::from_secs(2)).await;
+                continue;
+            }
         }
-    });
+        if !wait_for_advertisement(&adapter, addr, Duration::from_secs(10)).await {
+            // Back off so a controller left switched off doesn't keep the radio scanning nonstop.
+            misses += 1;
+            sleep(Duration::from_secs((5 * misses).min(30))).await;
+            continue;
+        }
+        misses = 0;
+        println!("[Daemon] {} is advertising again; reconnecting", addr);
+        // Boxed to break the async type cycle (handle_pair_device -> watcher -> spawn_reconnect).
+        let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
+            handle_pair_device(adapter.clone(), addr_u64, state.clone(), connect_lock.clone(), tx.clone()),
+        );
+        fut.await;
+        if state.lock().await.connected_devices.contains_key(&addr_u64) {
+            println!("[Daemon] Reconnected {} after link drop", addr);
+            return;
+        }
+        sleep(Duration::from_secs(3)).await;
+    }
 }
 
 fn build_frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
@@ -703,118 +719,136 @@ async fn handle_pair_device_inner(
         st.connected_devices.remove(&addr_u64);
     }
 
-    // Serialize physical BLE connect attempts so BlueZ does not abort concurrent connections
+    // Serialize physical BLE connect attempts so BlueZ does not abort concurrent connections. The lock
+    // is held only while the link is being established, not during GATT discovery, so a slow device
+    // (a Polar H10 can take 20s+) doesn't keep the others from connecting.
     let mut connected = dev.is_connected().await.unwrap_or(false);
     let mut resolved = dev.is_services_resolved().await.unwrap_or(false);
     if !connected || !resolved {
-        let _guard = connect_lock.lock().await;
-        connected = dev.is_connected().await.unwrap_or(false);
-        resolved = dev.is_services_resolved().await.unwrap_or(false);
-        if !connected || !resolved {
-            for attempt in 1..=4 {
-                // Ensure BlueZ has an active LE advertisement for this Random-address BLE device.
-                // When StopDiscovery runs, BlueZ purges temporary unbonded BLE devices or forgets their LE bearer,
-                // causing Device1.Connect() to hang for 20s on BR/EDR or fail with le-connection-abort-by-local.
-                if attempt > 1 || dev.rssi().await.ok().flatten().is_none() {
-                    println!(
-                        "[Daemon] Refreshing LE advertisement for {} before connect attempt {}...",
-                        addr, attempt
-                    );
-                    let filter = DiscoveryFilter {
-                        transport: DiscoveryTransport::Le,
-                        duplicate_data: true,
-                        ..Default::default()
-                    };
-                    let _ = adapter.set_discovery_filter(filter).await;
-                    if let Ok(mut disc) = adapter.discover_devices().await {
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
-                        while tokio::time::Instant::now() < deadline {
-                            if tokio::time::timeout(Duration::from_millis(200), disc.next()).await.is_ok() {
-                                if dev.rssi().await.ok().flatten().is_some() {
-                                    break;
-                                }
+        for attempt in 1..=4 {
+            let guard = connect_lock.lock().await;
+            connected = dev.is_connected().await.unwrap_or(false);
+            resolved = dev.is_services_resolved().await.unwrap_or(false);
+            if connected && resolved {
+                break;
+            }
+            // Ensure BlueZ has an active LE advertisement for this Random-address BLE device.
+            // When StopDiscovery runs, BlueZ purges temporary unbonded BLE devices or forgets their LE bearer,
+            // causing Device1.Connect() to hang for 20s on BR/EDR or fail with le-connection-abort-by-local.
+            if attempt > 1 || dev.rssi().await.ok().flatten().is_none() {
+                println!(
+                    "[Daemon] Refreshing LE advertisement for {} before connect attempt {}...",
+                    addr, attempt
+                );
+                let filter = DiscoveryFilter {
+                    transport: DiscoveryTransport::Le,
+                    duplicate_data: true,
+                    ..Default::default()
+                };
+                let _ = adapter.set_discovery_filter(filter).await;
+                if let Ok(mut disc) = adapter.discover_devices().await {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                    while tokio::time::Instant::now() < deadline {
+                        if tokio::time::timeout(Duration::from_millis(200), disc.next()).await.is_ok() {
+                            if dev.rssi().await.ok().flatten().is_some() {
+                                break;
                             }
                         }
                     }
                 }
+            }
 
-                // Wait 400ms after stopping discovery so the HCI controller closes its LE scan window cleanly
-                sleep(Duration::from_millis(400)).await;
+            // Wait 400ms after stopping discovery so the HCI controller closes its LE scan window cleanly
+            sleep(Duration::from_millis(400)).await;
 
-                let cur_rssi = dev.rssi().await.ok().flatten();
-                println!(
-                    "[Daemon] Connect attempt {} for {} ({}) RSSI={}...",
-                    attempt,
-                    addr,
-                    name,
-                    cur_rssi.map(|r| format!("{} dBm", r)).unwrap_or_else(|| "not seen".into())
-                );
-                let conn_res = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    connect_le(&adapter, addr, &dev),
-                )
-                .await;
-                match conn_res {
-                    Ok(Ok(())) => {
-                        connected = true;
-                    }
-                    Ok(Err(e)) => {
-                        eprintln!("[Daemon] Connect attempt {} failed for {}: {}", attempt, addr, e);
-                        if e.contains("In Progress") || e.contains("InProgress") || e.contains("Timeout") {
-                            disconnect_le(&adapter, addr, &dev).await;
-                            sleep(Duration::from_millis(1500)).await;
-                        }
-                        connected = dev.is_connected().await.unwrap_or(false);
-                    }
-                    Err(_) => {
-                        eprintln!("[Daemon] Connect attempt {} timed out after 10s for {}", attempt, addr);
-                        disconnect_le(&adapter, addr, &dev).await;
-                        sleep(Duration::from_millis(1000)).await;
-                        connected = false;
-                    }
+            let cur_rssi = dev.rssi().await.ok().flatten();
+            println!(
+                "[Daemon] Connect attempt {} for {} ({}) RSSI={}...",
+                attempt,
+                addr,
+                name,
+                cur_rssi.map(|r| format!("{} dBm", r)).unwrap_or_else(|| "not seen".into())
+            );
+            let conn_res = tokio::time::timeout(
+                Duration::from_secs(10),
+                connect_le(&adapter, addr, &dev),
+            )
+            .await;
+            match conn_res {
+                Ok(Ok(())) => {
+                    connected = true;
                 }
-
-                if connected {
-                    // The link is up, so GATT discovery is in progress. Uncached first-time discovery on
-                    // Zwift Play can take several seconds; keep waiting while the link stays alive and
-                    // bail out immediately if it drops (never tear down a healthy connection ourselves).
-                    for _ in 1..=150 {
-                        if dev.is_services_resolved().await.unwrap_or(false) {
-                            resolved = true;
-                            break;
-                        }
-                        if !dev.is_connected().await.unwrap_or(false) {
-                            connected = false;
-                            break;
-                        }
-                        sleep(Duration::from_millis(100)).await;
+                Ok(Err(e)) => {
+                    eprintln!("[Daemon] Connect attempt {} failed for {}: {}", attempt, addr, e);
+                    if e.contains("In Progress") || e.contains("InProgress") || e.contains("Timeout") {
+                        disconnect_le(&adapter, addr, &dev).await;
+                        sleep(Duration::from_millis(1500)).await;
                     }
-                    if resolved {
-                        break;
-                    }
-                    if connected {
-                        eprintln!(
-                            "[Daemon] Connected to {} but GATT services did not resolve within 15s; resetting connection...",
-                            addr
-                        );
-                    } else {
-                        eprintln!(
-                            "[Daemon] Link to {} dropped during GATT discovery (radio/link-layer failure)",
-                            addr
-                        );
-                    }
-                    let _ = dev.disconnect().await;
+                    connected = dev.is_connected().await.unwrap_or(false);
+                }
+                Err(_) => {
+                    eprintln!("[Daemon] Connect attempt {} timed out after 10s for {}", attempt, addr);
+                    disconnect_le(&adapter, addr, &dev).await;
+                    sleep(Duration::from_millis(1000)).await;
                     connected = false;
                 }
-
-                sleep(Duration::from_millis(500)).await;
             }
+
+            drop(guard);
+
+            if connected {
+                // The link is up, so GATT discovery is in progress. Keep waiting while the link stays
+                // alive and bail out immediately if it drops. A cold Polar H10 (bonded) can take ~20s
+                // from link-up to ServicesResolved, so a short cap here tears down a healthy link.
+                let gatt_start = tokio::time::Instant::now();
+                for _ in 1..=450 {
+                    if dev.is_services_resolved().await.unwrap_or(false) {
+                        resolved = true;
+                        break;
+                    }
+                    if !dev.is_connected().await.unwrap_or(false) {
+                        connected = false;
+                        break;
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+                if resolved {
+                    println!(
+                        "[Daemon] GATT services for {} resolved {} ms after link-up",
+                        addr,
+                        gatt_start.elapsed().as_millis()
+                    );
+                    break;
+                }
+                if connected {
+                    eprintln!(
+                        "[Daemon] Connected to {} but GATT services did not resolve within 45s; resetting connection...",
+                        addr
+                    );
+                } else {
+                    eprintln!(
+                        "[Daemon] Link to {} dropped during GATT discovery (radio/link-layer failure)",
+                        addr
+                    );
+                }
+                let _ = dev.disconnect().await;
+                connected = false;
+            }
+
+            sleep(Duration::from_millis(500)).await;
         }
     }
 
     if !connected || !resolved {
         eprintln!("[Daemon] Could not connect and resolve GATT services for {}", addr);
-        let _ = tx.send(build_evt_device_update(4, addr_u64, rssi, &name, &[]));
+        // ZwiftApp.exe does not re-request a pair after a status=4, so leave its pair pending and keep
+        // trying in the background while it still wants this device. No-op if a loop already runs.
+        if state.lock().await.wanted.contains(&addr_u64) && !tx.is_closed() {
+            println!("[Daemon] Will keep retrying {} in the background", addr);
+            spawn_reconnect(adapter.clone(), addr_u64, state.clone(), connect_lock.clone(), tx.clone());
+        } else {
+            let _ = tx.send(build_evt_device_update(4, addr_u64, rssi, &name, &[]));
+        }
         return;
     }
 
@@ -1144,6 +1178,7 @@ async fn handle_client(stream: TcpStream, adapter: Adapter) -> Result<()> {
         connected_tasks: HashMap::new(),
         pairing_in_progress: HashSet::new(),
         wanted: HashSet::new(),
+        reconnecting: HashSet::new(),
     }));
 
     // Writer task
